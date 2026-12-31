@@ -59,31 +59,74 @@ CAMERA_ORDER: tuple[str, str, str] = ("head_left", "left_arm", "right_arm")
 DEFAULT_RUN_DIR = Path("/mnt/data3/jiangxirui/train_outputs/swiftwam_move_packages_apart_156_5")
 DEFAULT_DATA_ROOT = Path("/mnt/data3/jiangxirui/datasets/swiftwam_roots/move_the_packages_apart_156_5")
 
-# Named real-time profiles calibrated from RTX 6000D (GPU 4) measurements with 3-seed Flow-IDM:
-#   - fast   : P=6, d=4, fsteps=4, blend=3, idm_stale=obs (175ms / 200ms budget; 43ms f2a << 133ms lookahead)
-#   - smooth : P=8, d=4, fsteps=10, blend=3, idm_stale=obs (255ms / 267ms budget; JerkRatio~1.06; 75ms f2a < 133ms)
-#   - sync   : P=8, d=0, fsteps=10, blend=3, idm_stale=""   (blocking debug / offline parity mode)
+# Wire camera resolution presets (all downsampled by client via cv2.INTER_AREA):
+#   - native  : 384x480 + 2x 192x256 (~83 KB @ JPEG q=92; LAN / high-bandwidth)
+#   - 256     : 3x 256x256           (~35 KB @ JPEG q=70)
+#   - 224     : 3x 224x224           (~25 KB @ JPEG q=65; native DINOv2-S input size)
+#   - compact : head 224x224 + wrists 160x160 (~19 KB @ JPEG q=65, ~14 KB @ WebP q=65; best for WAN SSH tunnels!)
+WIRE_SIZE_PRESETS: dict[str, dict[str, list[int]]] = {
+    "native": {"head_left": [384, 480], "left_arm": [192, 256], "right_arm": [192, 256]},
+    "256": {"head_left": [256, 256], "left_arm": [256, 256], "right_arm": [256, 256]},
+    "224": {"head_left": [224, 224], "left_arm": [224, 224], "right_arm": [224, 224]},
+    "compact": {"head_left": [224, 224], "left_arm": [160, 160], "right_arm": [160, 160]},
+}
+
+# Named real-time profiles calibrated from RTX 6000D + WAN SSH tunnel measurements with 3-seed Flow-IDM:
+#   - wan          : stride=4 (7.5Hz), compact wire (~19KB -> ~145 KB/s), P=8, d=4, fsteps=4, rolling+repeat_odd
+#   - wan_scratch4 : stride=4 (7.5Hz), compact wire (~19KB -> ~145 KB/s), P=8, d=8 (267ms lookahead!), fsteps=4, scratch4
+#   - fast         : stride=2 (15Hz),  224 wire (~25KB), P=6, d=4, fsteps=4, blend=3 (LAN / fast tunnel)
+#   - smooth       : stride=2 (15Hz),  native wire (~83KB), P=8, d=4, fsteps=10, blend=3 (LAN)
+#   - sync         : stride=2 (15Hz),  native wire, P=8, d=0, fsteps=10, blend=3 (blocking debug mode)
 PROFILES: dict[str, dict[str, Any]] = {
+    "wan": {
+        "video_frame_stride": 4,
+        "n_action_steps": 8,
+        "async_delay_steps": 4,
+        "fsteps": 4,
+        "blend_steps": 3,
+        "idm_stale": "obs",
+        "wire_size": "compact",
+        "wm_mode": "rolling",
+    },
+    "wan_scratch4": {
+        "video_frame_stride": 4,
+        "n_action_steps": 8,
+        "async_delay_steps": 8,
+        "fsteps": 4,
+        "blend_steps": 3,
+        "idm_stale": "",
+        "wire_size": "compact",
+        "wm_mode": "scratch4",
+    },
     "fast": {
+        "video_frame_stride": 2,
         "n_action_steps": 6,
         "async_delay_steps": 4,
         "fsteps": 4,
         "blend_steps": 3,
         "idm_stale": "obs",
+        "wire_size": "224",
+        "wm_mode": "rolling",
     },
     "smooth": {
+        "video_frame_stride": 2,
         "n_action_steps": 8,
         "async_delay_steps": 4,
         "fsteps": 10,
         "blend_steps": 3,
         "idm_stale": "obs",
+        "wire_size": "native",
+        "wm_mode": "rolling",
     },
     "sync": {
+        "video_frame_stride": 2,
         "n_action_steps": 8,
         "async_delay_steps": 0,
         "fsteps": 10,
         "blend_steps": 3,
         "idm_stale": "",
+        "wire_size": "native",
+        "wm_mode": "rolling",
     },
 }
 
@@ -156,15 +199,19 @@ class SwiftWAMGalbotRunner:
         async_delay_steps: int = 4,
         blend_steps: int = 3,
         max_abs_wz: float = 0.65,
+        wm_mode: str = "rolling",
+        wire_cameras: dict[str, list[int]] | None = None,
         task_lookup: dict[str, int] | None = None,
     ) -> None:
-        if video_frame_stride != 2:
-            raise ValueError(f"SwiftWAM Galbot G1 checkpoints require video_frame_stride=2 (15 Hz), got {video_frame_stride}")
+        if video_frame_stride not in (2, 4):
+            raise ValueError(f"SwiftWAM supports video_frame_stride in (2, 4), got {video_frame_stride}")
+        if wm_mode not in ("rolling", "scratch4"):
+            raise ValueError(f"wm_mode must be 'rolling' or 'scratch4', got {wm_mode!r}")
         horizon = int(2 * pol.na.H)
         if n_action_steps <= 0 or n_action_steps % video_frame_stride != 0:
             raise ValueError(f"n_action_steps ({n_action_steps}) must be a positive multiple of stride ({video_frame_stride})")
-        if async_delay_steps < 0 or async_delay_steps % video_frame_stride != 0:
-            raise ValueError(f"async_delay_steps ({async_delay_steps}) must be a non-negative multiple of stride ({video_frame_stride})")
+        if async_delay_steps < 0 or async_delay_steps % 2 != 0:
+            raise ValueError(f"async_delay_steps ({async_delay_steps}) must be a non-negative even integer")
         if n_action_steps + async_delay_steps > horizon:
             raise ValueError(
                 f"n_action_steps ({n_action_steps}) + async_delay_steps ({async_delay_steps}) "
@@ -175,10 +222,17 @@ class SwiftWAMGalbotRunner:
         self.dev = pol.dev
         self.fps = float(fps)
         self.stride = int(video_frame_stride)
+        self.wm_substeps = self.stride // 2  # 1 for stride=2 (15Hz), 2 for stride=4 (7.5Hz -> repeat odd step)
         self.n_action_steps = int(n_action_steps)
         self.async_delay_steps = int(async_delay_steps)
         self.blend_steps = int(blend_steps)
         self.max_abs_wz = float(max_abs_wz)
+        self.wm_mode = str(wm_mode)
+        self.wire_cameras = (
+            {cam: list(hw) for cam, hw in wire_cameras.items()}
+            if wire_cameras is not None
+            else {cam: list(hw) for cam, hw in EXPECTED_CAMERAS_GALBOT_G1.items()}
+        )
         self.horizon = horizon
 
         # Map canonical training instructions directly to pre-encoded table rows (avoids loading Flan-T5).
@@ -219,18 +273,16 @@ class SwiftWAMGalbotRunner:
         pol.hist = pol.whist = pol.phist = pol.rw = pol.rv = pol.chist = pol._pend = None
         pol._ens = [[] for _ in range(pol.a.n_env)]
 
-    def _update_histories(
+    def _push_encoded_history(
         self,
-        obs_256: tuple[np.ndarray, np.ndarray, np.ndarray],
+        z: torch.Tensor,
+        zw: torch.Tensor | None,
         state46: np.ndarray,
         *,
         fresh: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         pol = self.pol
         dev = self.dev
-        enc_out = pol.encode([obs_256])
-        z, zw = enc_out if pol.nw else (enc_out, None)
-
         if pol.hist is None:
             T, D = pol.dims
             pol.hist = torch.zeros(pol.a.n_env, pol.K, T, D, dtype=torch.float16, device=dev)
@@ -246,6 +298,7 @@ class SwiftWAMGalbotRunner:
             pol.hist[0:1] = h
             wh = ph = None
             if pol.nw:
+                assert zw is not None
                 wh = zw[:, None].expand(-1, pol.nw, -1, -1).contiguous()
                 pol.whist[0:1] = wh
             if pol.npf:
@@ -258,6 +311,7 @@ class SwiftWAMGalbotRunner:
         pol.hist[0:1] = h
         wh = ph = None
         if pol.nw:
+            assert zw is not None
             wh = torch.cat([pol.whist[0:1, 1:], zw[:, None]], dim=1)
             pol.whist[0:1] = wh
         if pol.npf:
@@ -265,6 +319,25 @@ class SwiftWAMGalbotRunner:
             ph = torch.cat([pol.phist[0:1, 1:], pv[:, None]], dim=1)
             pol.phist[0:1] = ph
         return h, wh, ph
+
+    def _encode_obs(self, obs_256: tuple[np.ndarray, np.ndarray, np.ndarray]) -> tuple[torch.Tensor, torch.Tensor | None]:
+        enc_out = self.pol.encode([obs_256])
+        return enc_out if self.pol.nw else (enc_out, None)
+
+    def _advance_wm_only(self, h: torch.Tensor, lang_row: int) -> None:
+        pol = self.pol
+        ti = torch.tensor([lang_row], dtype=torch.long, device=self.dev)
+        txt, tm = pol.temb[ti], pol.tmask[ti]
+        kw = sw_idm.SAMPLERS[pol.a.sampler]
+        with pol.ac():
+            p = pol.rolling(h, txt, tm, self._slot_t, self._fresh_false, kw)
+            if pol.cslot:
+                if pol.chist is None:
+                    pol.chist = torch.zeros(
+                        pol.a.n_env, h.shape[1], p.shape[2], h.shape[3], dtype=h.dtype, device=h.device
+                    )
+                cur = p[:, 0, : h.shape[2]].to(h.dtype)
+                pol.chist[0:1] = torch.cat([pol.chist[0:1, 1:], cur[:, None]], dim=1)
 
     def _decode_idm(
         self,
@@ -303,27 +376,42 @@ class SwiftWAMGalbotRunner:
         obs_256: tuple[np.ndarray, np.ndarray, np.ndarray],
         state46: np.ndarray,
         lang_row: int,
-    ) -> ChunkPlan:
+        plan_future: Future[ChunkPlan],
+    ) -> None:
         pol = self.pol
-        t0 = time.perf_counter()
-        self._clear_policy_state()
-        self._prev_full = None
+        try:
+            t0 = time.perf_counter()
+            self._clear_policy_state()
+            self._prev_full = None
 
-        h, wh, ph = self._update_histories(obs_256, state46, fresh=True)
-        ti = torch.tensor([lang_row], dtype=torch.long, device=self.dev)
-        txt, tm = pol.temb[ti], pol.tmask[ti]
-        kw = sw_idm.SAMPLERS[pol.a.sampler]
+            z, zw = self._encode_obs(obs_256)
+            h, wh, ph = self._push_encoded_history(z, zw, state46, fresh=True)
+            ti = torch.tensor([lang_row], dtype=torch.long, device=self.dev)
+            txt, tm = pol.temb[ti], pol.tmask[ti]
+            kw = sw_idm.SAMPLERS[pol.a.sampler]
 
-        with pol.ac():
-            # Episode start is always synchronous scratch4 (populates rolling cache).
-            p = pol.rolling(h, txt, tm, self._slot_t, self._fresh_true, kw)
-            acts_raw = self._decode_idm(h, p, wh, ph, fresh=True)
+            with pol.ac():
+                p = pol.rolling(h, txt, tm, self._slot_t, self._fresh_true, kw)
+                acts_raw = self._decode_idm(h, p, wh, ph, fresh=True)
 
-        acts_full = sanitize_action_chunk(acts_raw, max_abs_wz=self.max_abs_wz)
-        self._prev_full = acts_full
-        n_rows = self.n_action_steps + self.async_delay_steps
-        gen_ms = (time.perf_counter() - t0) * 1000.0
-        return ChunkPlan(index=0, commands=acts_full[:n_rows].copy(), generate_ms=gen_ms, commit_ms=0.0)
+            acts_full = sanitize_action_chunk(acts_raw, max_abs_wz=self.max_abs_wz)
+            self._prev_full = acts_full
+            n_rows = self.n_action_steps + self.async_delay_steps
+            gen_ms = (time.perf_counter() - t0) * 1000.0
+            plan_future.set_result(ChunkPlan(index=0, commands=acts_full[:n_rows].copy(), generate_ms=gen_ms))
+
+            # For stride=4 (7.5 Hz upload), pre-advance the odd 15 Hz WM substep after returning chunk 0
+            # so the rolling cache & history stay time-aligned at 15 Hz when obs_4 arrives!
+            if self.wm_substeps > 1:
+                h_odd, _, _ = self._push_encoded_history(z, zw, state46, fresh=False)
+                if self.wm_mode == "rolling":
+                    self._advance_wm_only(h_odd, lang_row)
+                    if self.dev.type == "cuda":
+                        torch.cuda.synchronize()
+        except BaseException as exc:
+            if not plan_future.done():
+                plan_future.set_exception(exc)
+            raise
 
     @torch.inference_mode()
     def _worker_observe_only(
@@ -332,22 +420,13 @@ class SwiftWAMGalbotRunner:
         state46: np.ndarray,
         lang_row: int,
     ) -> float:
-        """Advance 15 Hz WM history and 1-NFE rolling cache without running Flow-IDM."""
-        pol = self.pol
+        """Advance 15 Hz WM history (and rolling cache when wm_mode=='rolling') without running Flow-IDM."""
         t0 = time.perf_counter()
-        h, _wh, _ph = self._update_histories(obs_256, state46, fresh=False)
-        ti = torch.tensor([lang_row], dtype=torch.long, device=self.dev)
-        txt, tm = pol.temb[ti], pol.tmask[ti]
-        kw = sw_idm.SAMPLERS[pol.a.sampler]
-        with pol.ac():
-            p = pol.rolling(h, txt, tm, self._slot_t, self._fresh_false, kw)
-            if pol.cslot:
-                if pol.chist is None:
-                    pol.chist = torch.zeros(
-                        pol.a.n_env, h.shape[1], p.shape[2], h.shape[3], dtype=h.dtype, device=h.device
-                    )
-                cur = p[:, 0, : h.shape[2]].to(h.dtype)
-                pol.chist[0:1] = torch.cat([pol.chist[0:1, 1:], cur[:, None]], dim=1)
+        z, zw = self._encode_obs(obs_256)
+        for _ in range(self.wm_substeps):
+            h, _wh, _ph = self._push_encoded_history(z, zw, state46, fresh=False)
+            if self.wm_mode == "rolling":
+                self._advance_wm_only(h, lang_row)
         if self.dev.type == "cuda":
             torch.cuda.synchronize()
         ms = (time.perf_counter() - t0) * 1000.0
@@ -363,21 +442,24 @@ class SwiftWAMGalbotRunner:
         lang_row: int,
         plan_future: Future[ChunkPlan],
     ) -> None:
-        """Generate chunk ``chunk_idx``; in SwiftWAM-Async mode resolves ``plan_future`` BEFORE ``roll_commit()``."""
+        """Generate chunk ``chunk_idx``; resolves ``plan_future`` BEFORE background ``roll_commit`` / odd substep."""
         pol = self.pol
         try:
             t0 = time.perf_counter()
-            h, wh, ph = self._update_histories(obs_256, state46, fresh=False)
+            z, zw = self._encode_obs(obs_256)
+            h, wh, ph = self._push_encoded_history(z, zw, state46, fresh=False)
             ti = torch.tensor([lang_row], dtype=torch.long, device=self.dev)
             txt, tm = pol.temb[ti], pol.tmask[ti]
             kw = sw_idm.SAMPLERS[pol.a.sampler]
 
             with pol.ac():
-                if pol.stl:
+                if self.wm_mode == "scratch4":
+                    p = pol.rolling(h, txt, tm, self._slot_t, self._fresh_true, kw)
+                elif pol.stl:
                     p = pol.rolling_pre(h, txt, tm, self._slot_t, self._fresh_false, kw)
                 else:
                     p = pol.rolling(h, txt, tm, self._slot_t, self._fresh_false, kw)
-                acts_raw = self._decode_idm(h, p, wh, ph, fresh=False)
+                acts_raw = self._decode_idm(h, p, wh, ph, fresh=(self.wm_mode == "scratch4"))
 
             acts_full = sanitize_action_chunk(acts_raw, max_abs_wz=self.max_abs_wz)
             acts_blended = crossfade_overlapping_chunk(
@@ -394,14 +476,22 @@ class SwiftWAMGalbotRunner:
             cmds = acts_blended[start_row:end_row].copy()
             gen_ms = (time.perf_counter() - t0) * 1000.0
 
-            # Resolve next_plan() IMMEDIATELY so the client gets true SwiftWAM-Async frame-to-action latency!
+            # Resolve next_plan() IMMEDIATELY so the client gets minimal frame-to-action latency!
             plan_future.set_result(ChunkPlan(index=chunk_idx, commands=cmds, generate_ms=gen_ms))
 
-            # Now commit the 1-NFE WM rolling update on the same serialized CUDA worker before the next push_frame.
+            # Background WM cache maintenance on the serialized CUDA worker before the next frame:
+            tc0 = time.perf_counter()
+            did_bg = False
             if pol._pend is not None:
-                tc0 = time.perf_counter()
                 with pol.ac():
                     pol.roll_commit()
+                did_bg = True
+            if self.wm_substeps > 1:
+                h_odd, _, _ = self._push_encoded_history(z, zw, state46, fresh=False)
+                if self.wm_mode == "rolling":
+                    self._advance_wm_only(h_odd, lang_row)
+                    did_bg = True
+            if did_bg:
                 if self.dev.type == "cuda":
                     torch.cuda.synchronize()
                 self._last_commit_ms = (time.perf_counter() - tc0) * 1000.0
@@ -424,9 +514,13 @@ class SwiftWAMGalbotRunner:
         self.wait()
         self._reset_episode_tracking()
         self.lang_row = self._resolve_lang_row(instruction)
-        fut = self.worker.submit(self._worker_start, obs_256, np.asarray(state46, dtype=np.float32), self.lang_row)
-        self.plans[0] = fut
-        return fut.result()
+        plan_future: Future[ChunkPlan] = Future()
+        self.plans[0] = plan_future
+        work_fut = self.worker.submit(
+            self._worker_start, obs_256, np.asarray(state46, dtype=np.float32), self.lang_row, plan_future
+        )
+        self.observe_futures.append(work_fut)
+        return plan_future.result()
 
     def push_frame(self, obs_256: tuple[np.ndarray, np.ndarray, np.ndarray], state46: np.ndarray) -> None:
         self._drain_completed_observes()
@@ -506,11 +600,12 @@ class SwiftWAMPolicyServer:
         return {
             "fps": float(self.runner.fps),
             "video_frame_stride": int(self.runner.stride),
-            "cameras": {cam: list(hw) for cam, hw in EXPECTED_CAMERAS_GALBOT_G1.items()},
+            "cameras": {cam: list(hw) for cam, hw in self.runner.wire_cameras.items()},
             "resize": "stretch",
             "async_delay_steps": int(self.runner.async_delay_steps),
             "n_action_steps": int(self.runner.n_action_steps),
-            "image_encodings": ["raw", "jpeg"],
+            "image_encodings": ["raw", "jpeg", "webp"],
+            "push_no_ack": True,
             "state_fields": EXPECTED_STATE_FIELDS_46,
             "command_fields": EXPECTED_COMMAND_FIELDS_35,
             "policy_name": "swiftwam",
@@ -518,11 +613,16 @@ class SwiftWAMPolicyServer:
 
     @staticmethod
     def _unpack_observation(arrays: dict[str, np.ndarray]) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray], np.ndarray]:
-        imgs = tuple(to256(decode_camera_array(arrays, cam), 256) for cam in CAMERA_ORDER)
+        imgs = []
+        for cam in CAMERA_ORDER:
+            img = decode_camera_array(arrays, cam)
+            # Keep 224x224 directly (native DINOv2-S input size) to avoid redundant 224->256->224 blur;
+            # resize any other resolution to 256x256 with cv2.INTER_AREA (matching build_galbot_g1_root.py).
+            imgs.append(img if img.shape[:2] == (224, 224) else to256(img, 256))
         state = np.asarray(arrays["state"], dtype=np.float32).reshape(-1)
         if state.size != 46 or not np.all(np.isfinite(state)):
             raise ValueError(f"Expected finite 46D state vector, got shape={state.shape}")
-        return imgs, state  # type: ignore[return-value]
+        return tuple(imgs), state  # type: ignore[return-value]
 
     def handle(self, method: str, arguments: dict[str, Any], arrays: dict[str, np.ndarray]) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
         if method == "describe":
@@ -569,18 +669,36 @@ class SwiftWAMPolicyServer:
 
 
 def serve_connection(connection: socket.socket, server: SwiftWAMPolicyServer) -> None:
-    """Serve one client connection until it disconnects."""
+    """Serve one client connection until it disconnects (supports pipelined ``push_frame_noack``)."""
+    pending_error: str | None = None
     while True:
         try:
             request, arrays = receive_message(connection)
         except (ConnectionError, OSError):
             return
-        try:
-            result, reply_arrays = server.handle(request["method"], request.get("arguments") or {}, arrays)
-            reply: dict[str, Any] = {"result": result}
-        except Exception:
-            reply, reply_arrays = {"error": traceback.format_exc()}, {}
-            logger.error("[Server] RPC error:\n%s", reply["error"])
+        method = request["method"]
+        if method == "push_frame_noack":
+            if pending_error is None:
+                try:
+                    server.handle("push_frame", request.get("arguments") or {}, arrays)
+                except Exception:
+                    pending_error = traceback.format_exc()
+                    logger.error("[Server] push_frame_noack error:\n%s", pending_error)
+            continue
+
+        if method == "start":
+            pending_error = None
+
+        if pending_error is not None and method != "describe":
+            reply, reply_arrays = {"error": pending_error}, {}
+            pending_error = None
+        else:
+            try:
+                result, reply_arrays = server.handle(method, request.get("arguments") or {}, arrays)
+                reply = {"result": result}
+            except Exception:
+                reply, reply_arrays = {"error": traceback.format_exc()}, {}
+                logger.error("[Server] RPC error:\n%s", reply["error"])
         try:
             send_message(connection, reply, reply_arrays)
         except (ConnectionError, OSError):
@@ -607,8 +725,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--profile",
         choices=tuple(PROFILES.keys()),
-        default="fast",
-        help="Real-time cadence preset: fast (P=6,d=4,fsteps=4), smooth (P=8,d=4,fsteps=10), sync (P=8,d=0,fsteps=10)",
+        default="wan",
+        help="Real-time cadence preset: wan (7.5Hz compact P=8 d=4 f4), wan_scratch4 (7.5Hz compact P=8 d=8 f4), fast (15Hz 224 P=6 d=4 f4), smooth (15Hz native P=8 d=4 f10), sync",
     )
     p.add_argument("--run-dir", type=Path, default=DEFAULT_RUN_DIR, help="SwiftWAM training output directory")
     p.add_argument("--wm", type=str, default="", help="Override WM checkpoint path (default: <run-dir>/wm_stage2/ckpt.pt)")
@@ -620,7 +738,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Comma-separated extra IDM seed checkpoints, 'auto' (load idm_s1.pt,idm_s2.pt if present), or '' (single IDM)",
     )
     p.add_argument("--wm-data", type=Path, default=DEFAULT_DATA_ROOT, help="SwiftWAM feature root (for info.json & text table)")
-    p.add_argument("--n-action-steps", type=int, default=None, help="Override actions executed per chunk P (even, P+d<=16)")
+    p.add_argument("--video-frame-stride", type=int, choices=(2, 4), default=None, help="Override client upload stride (2=15Hz, 4=7.5Hz)")
+    p.add_argument("--wire-size", choices=tuple(WIRE_SIZE_PRESETS.keys()), default=None, help="Override wire camera resolution preset")
+    p.add_argument("--wm-mode", choices=("rolling", "scratch4"), default=None, help="Override WM sampling mode")
+    p.add_argument("--n-action-steps", type=int, default=None, help="Override actions executed per chunk P (P+d<=16)")
     p.add_argument("--async-delay-steps", type=int, default=None, help="Override async lookahead steps d (even, 0=sync)")
     p.add_argument("--fsteps", type=int, default=None, help="Override Flow-IDM Euler steps (e.g., 2, 4, 10)")
     p.add_argument("--cfg", type=float, default=3.0, help="WM language classifier-free guidance weight (default: 3.0)")
@@ -637,12 +758,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def build_server_from_args(args: argparse.Namespace) -> SwiftWAMPolicyServer:
     prof = PROFILES[args.profile]
+    video_frame_stride = int(prof["video_frame_stride"] if args.video_frame_stride is None else args.video_frame_stride)
     n_action_steps = int(prof["n_action_steps"] if args.n_action_steps is None else args.n_action_steps)
     async_delay_steps = int(prof["async_delay_steps"] if args.async_delay_steps is None else args.async_delay_steps)
     fsteps = int(prof["fsteps"] if args.fsteps is None else args.fsteps)
     blend_steps = int(prof["blend_steps"] if args.blend_steps is None else args.blend_steps)
     idm_stale = str(prof["idm_stale"] if args.idm_stale is None else args.idm_stale)
+    wire_size = str(prof["wire_size"] if args.wire_size is None else args.wire_size)
+    wm_mode = str(prof["wm_mode"] if args.wm_mode is None else args.wm_mode)
     if async_delay_steps == 0 and args.idm_stale is None:
+        idm_stale = ""
+    if wm_mode == "scratch4":
         idm_stale = ""
 
     run_dir = Path(args.run_dir)
@@ -660,12 +786,15 @@ def build_server_from_args(args: argparse.Namespace) -> SwiftWAMPolicyServer:
     torch.set_num_threads(1)
 
     logger.info(
-        "[SwiftWAM] Loading Policy | profile=%s P=%d d=%d fsteps=%d blend=%d idm_stale=%r cfg=%.1f | wm=%s idm=%s ens=%s",
+        "[SwiftWAM] Loading Policy | profile=%s stride=%d P=%d d=%d fsteps=%d blend=%d wire=%s wm_mode=%s idm_stale=%r cfg=%.1f | wm=%s idm=%s ens=%s",
         args.profile,
+        video_frame_stride,
         n_action_steps,
         async_delay_steps,
         fsteps,
         blend_steps,
+        wire_size,
+        wm_mode,
         idm_stale,
         args.cfg,
         wm_path,
@@ -697,11 +826,13 @@ def build_server_from_args(args: argparse.Namespace) -> SwiftWAMPolicyServer:
     runner = SwiftWAMGalbotRunner(
         pol,
         fps=30.0,
-        video_frame_stride=2,
+        video_frame_stride=video_frame_stride,
         n_action_steps=n_action_steps,
         async_delay_steps=async_delay_steps,
         blend_steps=blend_steps,
         max_abs_wz=float(args.max_abs_wz),
+        wm_mode=wm_mode,
+        wire_cameras=WIRE_SIZE_PRESETS[wire_size],
         task_lookup=task_lookup,
     )
     if args.warmup_steps > 0 and default_lang:

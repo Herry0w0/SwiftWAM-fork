@@ -13,14 +13,18 @@
 
 ## 一键启动命令
 
-### 1. GPU 服务器侧启动服务端（推荐默认 `fast` 档，或在独立 tmux 中运行）
+### 1. GPU 服务器侧启动服务端
 ```bash
 cd /home/jiangxirui/g1/SwiftWAM
 
-# 档位 A（推荐首选，低延迟）：GPU 4, 端口 8000, P=6, d=4, fsteps=4, blend=3, 3-seed IDM
-bash scripts/deploy/swiftwam_g1_server.sh
+# 公网 SSH 隧道推荐首选（wan 档：stride=4 7.5Hz + compact ~19KB + 无 ACK 流水推帧，带宽仅 ~145 KB/s）
+bash scripts/deploy/swiftwam_g1_server.sh --profile wan
 
-# 档位 B（极致平滑）：P=8, d=4, fsteps=10, blend=3 (JerkRatio ~ 1.06)
+# 公网高抖动备选（wan_scratch4 档：267ms 提前量 + 4-NFE scratch，精度几乎等同 15Hz）
+bash scripts/deploy/swiftwam_g1_server.sh --profile wan_scratch4
+
+# 局域网直连（LAN 15Hz 全帧率）：fast (P=6, d=4, fsteps=4) 或 smooth (P=8, d=4, fsteps=10)
+bash scripts/deploy/swiftwam_g1_server.sh --profile fast
 bash scripts/deploy/swiftwam_g1_server.sh --profile smooth
 ```
 

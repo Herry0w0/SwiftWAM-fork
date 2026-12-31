@@ -141,7 +141,8 @@ class MockSwiftWAMServer:
                     "resize": "stretch",
                     "async_delay_steps": self.async_delay_steps,
                     "n_action_steps": self.n_action_steps,
-                    "image_encodings": ["raw", "jpeg"],
+                    "image_encodings": ["raw", "jpeg", "webp"],
+                    "push_no_ack": True,
                     "state_fields": EXPECTED_STATE_FIELDS_46,
                     "command_fields": EXPECTED_COMMAND_FIELDS_35,
                     "policy_name": "swiftwam",
@@ -160,7 +161,7 @@ class MockSwiftWAMServer:
                 cmds = self._make_commands(last_state, n_rows)
                 plans = {0: (0, cmds)}
                 send_message(conn, {"result": {"chunk": 0, "generate_ms": 18.0}}, {"commands": cmds})
-            elif method == "push_frame":
+            elif method in ("push_frame", "push_frame_noack"):
                 if self.drop_on_push_count > 0 and len(self.received_push_steps) + 1 >= self.drop_on_push_count:
                     return
                 if self.push_frame_sleep_s > 0.0:
@@ -174,7 +175,8 @@ class MockSwiftWAMServer:
                     generated += 1
                     cmds = self._make_commands(last_state, self.n_action_steps)
                     plans[generated] = (generated, cmds)
-                send_message(conn, {"result": {}})
+                if method == "push_frame":
+                    send_message(conn, {"result": {}})
             elif method == "next_plan":
                 if self.next_plan_sleep_s > 0.0:
                     time.sleep(self.next_plan_sleep_s)
@@ -417,6 +419,36 @@ class TestSwiftWAMDeployUnit(unittest.TestCase):
         checker = SensorTimestampChecker(GalbotG1Config(max_ft_age_s=0.25), wall_ns_fn=lambda: now_ns[0])
         with self.assertRaises(SensorTimeoutError):
             checker.check_timestamp("ft:left", now_ns[0] - 300_000_000, 0.25)
+
+    def test_wan_stride4_webp_noack_pipelining(self):
+        srv = MockSwiftWAMServer(n_action_steps=8, async_delay_steps=4, stride=4, chassis_wz=0.20)
+        backend = MockGalbotBackend()
+        sdk = _make_mock_sdk(backend)
+        try:
+            with GalbotPolicyClient(
+                "127.0.0.1", srv.port, image_encoding="webp", jpeg_quality=65, push_no_ack=True
+            ) as policy:
+                self.assertTrue(policy.push_no_ack)
+                self.assertEqual(policy.image_encoding, "webp")
+                cfg = GalbotG1Config(
+                    dry_run=True, control_fps=30.0, dispatch_hz=30.0, sdk_init_wait_s=0.0,
+                    reset_start_pose=False, confirm_before_motion=False, record_jsonl=False,
+                )
+                robot = GalbotG1Robot(cfg, sdk_loader=lambda: sdk)
+                robot.connect()
+                try:
+                    res = run_swiftwam_episode(policy, robot, DEFAULT_INSTRUCTION, control_steps=48, paced=False)
+                    # Synchronize TCP stream before asserting final fire-and-forget no-ACK frame arrival.
+                    policy.describe()
+                finally:
+                    robot.disconnect()
+            self.assertIsNone(res["failure"])
+            self.assertEqual(res["control_steps"], 48)
+            self.assertEqual(srv.received_push_steps, list(range(4, 48, 4)))
+            assert srv.received_start_arrays is not None
+            self.assertIn("webp/head_left", srv.received_start_arrays)
+        finally:
+            srv.close()
 
     def test_sana_client_wire_compatibility(self):
         """Ensure Sana's existing GalbotPolicyClient talks to our SANAROBT mock/server without error."""

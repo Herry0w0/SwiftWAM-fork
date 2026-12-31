@@ -101,21 +101,34 @@ def encode_jpeg_rgb(rgb_frame: np.ndarray, quality: int = 92) -> np.ndarray:
     return np.ascontiguousarray(encoded.reshape(-1), dtype=np.uint8)
 
 
+def encode_webp_rgb(rgb_frame: np.ndarray, quality: int = 70) -> np.ndarray:
+    """Encode a uint8 RGB image ``[H, W, 3]`` into a 1D uint8 WebP byte array."""
+    q = int(quality)
+    if not (1 <= q <= 100):
+        raise ValueError(f"webp quality must be in [1, 100], got {quality}")
+    bgr = cv2.cvtColor(np.asarray(rgb_frame, dtype=np.uint8), cv2.COLOR_RGB2BGR)
+    ok, encoded = cv2.imencode(".webp", bgr, [int(cv2.IMWRITE_WEBP_QUALITY), q])
+    if not ok:
+        raise RuntimeError("cv2.imencode('.webp', ...) failed")
+    return np.ascontiguousarray(encoded.reshape(-1), dtype=np.uint8)
+
+
 def decode_camera_array(arrays: Mapping[str, np.ndarray], camera: str) -> np.ndarray:
-    """Decode an RGB uint8 image ``[H, W, 3]`` from ``image/<camera>`` or ``jpeg/<camera>``."""
+    """Decode an RGB uint8 image ``[H, W, 3]`` from ``image/``, ``jpeg/``, or ``webp/``."""
     raw_key = f"image/{camera}"
     if raw_key in arrays:
         img = np.asarray(arrays[raw_key], dtype=np.uint8)
         if img.ndim != 3 or img.shape[2] != 3:
             raise ValueError(f"Invalid raw image shape for camera {camera!r}: {img.shape}")
         return np.ascontiguousarray(img)
-    jpeg_key = f"jpeg/{camera}"
-    if jpeg_key in arrays:
-        bgr = cv2.imdecode(np.asarray(arrays[jpeg_key], dtype=np.uint8), cv2.IMREAD_COLOR)
-        if bgr is None:
-            raise ValueError(f"Failed to decode JPEG frame for camera {camera!r}")
-        return np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-    raise KeyError(f"Missing frame for camera {camera!r} (expected {raw_key!r} or {jpeg_key!r})")
+    for prefix in ("jpeg", "webp"):
+        key = f"{prefix}/{camera}"
+        if key in arrays:
+            bgr = cv2.imdecode(np.asarray(arrays[key], dtype=np.uint8), cv2.IMREAD_COLOR)
+            if bgr is None:
+                raise ValueError(f"Failed to decode {prefix.upper()} frame for camera {camera!r}")
+            return np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    raise KeyError(f"Missing frame for camera {camera!r} (expected {raw_key!r}, 'jpeg/{camera}', or 'webp/{camera}')")
 
 
 def _send_all(
@@ -318,10 +331,11 @@ class GalbotPolicyClient:
         connect_timeout: float = 15.0,
         rpc_timeout: float = 30.0,
         image_encoding: str = "auto",
-        jpeg_quality: int = 92,
+        jpeg_quality: int = 70,
+        push_no_ack: bool = True,
     ) -> None:
-        if image_encoding not in ("auto", "jpeg", "raw"):
-            raise ValueError(f"image_encoding must be 'auto', 'jpeg', or 'raw', got {image_encoding!r}")
+        if image_encoding not in ("auto", "jpeg", "webp", "raw"):
+            raise ValueError(f"image_encoding must be 'auto', 'jpeg', 'webp', or 'raw', got {image_encoding!r}")
         if not (1 <= int(jpeg_quality) <= 100):
             raise ValueError(f"jpeg_quality must be in [1, 100], got {jpeg_quality}")
 
@@ -331,6 +345,7 @@ class GalbotPolicyClient:
         self.rpc_timeout = float(rpc_timeout)
         self.requested_image_encoding = str(image_encoding)
         self.jpeg_quality = int(jpeg_quality)
+        self.requested_push_no_ack = bool(push_no_ack)
         self.last_tx_bytes: int = 0
         self._rpc_lock = threading.Lock()
 
@@ -341,6 +356,7 @@ class GalbotPolicyClient:
         try:
             self.description = self.describe(timeout=float(connect_timeout))
             self.image_encoding = self._resolve_image_encoding(self.requested_image_encoding, self.description)
+            self.push_no_ack = bool(self.requested_push_no_ack and self.description.get("push_no_ack", False))
         except BaseException:
             self.close()
             raise
@@ -349,10 +365,10 @@ class GalbotPolicyClient:
     def _resolve_image_encoding(requested: str, description: Mapping[str, Any]) -> str:
         advertised = set(description.get("image_encodings") or ("raw",))
         if requested == "auto":
-            return "jpeg" if "jpeg" in advertised else "raw"
-        if requested == "jpeg" and "jpeg" not in advertised:
+            return "jpeg" if "jpeg" in advertised else ("webp" if "webp" in advertised else "raw")
+        if requested in ("jpeg", "webp") and requested not in advertised:
             raise ValueError(
-                "Requested --image-encoding jpeg, but the remote server did not advertise JPEG support in describe()."
+                f"Requested --image-encoding {requested}, but the remote server advertised {sorted(advertised)}."
             )
         return requested
 
@@ -410,6 +426,8 @@ class GalbotPolicyClient:
             resized = resize_frame(img, target_size, resize)
             if self.image_encoding == "jpeg":
                 arrays[f"jpeg/{camera}"] = encode_jpeg_rgb(resized, self.jpeg_quality)
+            elif self.image_encoding == "webp":
+                arrays[f"webp/{camera}"] = encode_webp_rgb(resized, self.jpeg_quality)
             else:
                 arrays[f"image/{camera}"] = resized
         state_arr = np.ascontiguousarray(state, dtype=np.float64)
@@ -448,9 +466,21 @@ class GalbotPolicyClient:
         timeout: float | None = None,
         stop_event: threading.Event | None = None,
     ) -> None:
+        arrays = self.observation(images, state)
+        if self.push_no_ack:
+            eff_timeout = self.rpc_timeout if timeout is None else float(timeout)
+            with self._rpc_lock:
+                self.last_tx_bytes = send_message(
+                    self.connection,
+                    {"method": "push_frame_noack", "arguments": {}},
+                    arrays,
+                    timeout=eff_timeout,
+                    stop_event=stop_event,
+                )
+            return
         self.call(
             "push_frame",
-            arrays=self.observation(images, state),
+            arrays=arrays,
             timeout=timeout,
             stop_event=stop_event,
         )
@@ -714,6 +744,7 @@ __all__ = [
     "Plan",
     "decode_camera_array",
     "encode_jpeg_rgb",
+    "encode_webp_rgb",
     "episode_summary",
     "receive_bytes",
     "receive_message",

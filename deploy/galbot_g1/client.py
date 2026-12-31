@@ -238,15 +238,16 @@ def run_swiftwam_episode(
                 start_logged[0] = elapsed_s
                 logger.info("[SwiftWAM] Waiting for start() chunk 0 (%.1fs elapsed)...", elapsed_s)
 
-        enc_desc = f"jpeg(q={policy.jpeg_quality})" if policy.image_encoding == "jpeg" else "raw"
+        enc_desc = f"{policy.image_encoding}(q={policy.jpeg_quality})" if policy.image_encoding in ("jpeg", "webp") else "raw"
         logger.info(
-            "[SwiftWAM] Calling start(instruction=%r) | mode=%s(async_delay=%d) fps=%.1f stride=%d | encoding=%s async_push=%s",
+            "[SwiftWAM] Calling start(instruction=%r) | mode=%s(async_delay=%d) fps=%.1f stride=%d | encoding=%s push_no_ack=%s async_push=%s",
             instruction,
             "SYNC" if synchronous else "ASYNC_ROLLING",
             async_delay,
             fps,
             stride,
             enc_desc,
+            policy.push_no_ack,
             async_push,
         )
         plan = policy.start(
@@ -486,11 +487,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     srv_grp.add_argument(
         "--next-plan-stop-ms",
         type=float,
-        default=60.0,
-        help="Zero chassis wz=0 and hold arms if next_plan() stalls longer than this ms (default: 60)",
+        default=80.0,
+        help="Zero chassis wz=0 and hold arms if next_plan() stalls longer than this ms (default: 80)",
     )
-    srv_grp.add_argument("--image-encoding", choices=("auto", "jpeg", "raw"), default="auto")
-    srv_grp.add_argument("--jpeg-quality", type=int, default=92)
+    srv_grp.add_argument("--image-encoding", choices=("auto", "jpeg", "webp", "raw"), default="auto")
+    srv_grp.add_argument("--jpeg-quality", type=int, default=70, help="JPEG/WebP quality [1..100] (default: 70 for WAN SSH)")
+    srv_grp.add_argument("--ack-push", action="store_true", help="Disable pipelined no-ACK push_frame (wait for server ACK every frame)")
     srv_grp.add_argument("--sync-push", action="store_true", help="Send push_frame synchronously on the control thread")
     srv_grp.add_argument("--max-pending-pushes", type=int, default=8, help="AsyncFramePusher queue depth (default: 8)")
 
@@ -588,6 +590,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         rpc_timeout=args.rpc_timeout,
         image_encoding=args.image_encoding,
         jpeg_quality=args.jpeg_quality,
+        push_no_ack=not bool(args.ack_push),
     )
     try:
         desc = policy.description
@@ -595,14 +598,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         for w in warnings:
             logger.warning("[ServerCheck] %s", w)
         logger.info(
-            "[ServerCheck] OK | policy=%s fps=%.1f stride=%d n_action=%s async_delay=%d resize=%s encoding=%s cameras=%s",
+            "[ServerCheck] OK | policy=%s fps=%.1f stride=%d n_action=%s async_delay=%d resize=%s encoding=%s push_no_ack=%s cameras=%s",
             desc.get("policy_name", "unknown"),
             float(desc["fps"]),
             int(desc["video_frame_stride"]),
             desc.get("n_action_steps", "?"),
             int(desc["async_delay_steps"]),
             desc["resize"],
-            f"jpeg(q={policy.jpeg_quality})" if policy.image_encoding == "jpeg" else "raw",
+            f"{policy.image_encoding}(q={policy.jpeg_quality})" if policy.image_encoding in ("jpeg", "webp") else "raw",
+            policy.push_no_ack,
             desc["cameras"],
         )
         logger.info("[Task] %s: %r", task_tag, instruction)
